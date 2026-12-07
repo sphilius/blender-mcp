@@ -139,6 +139,27 @@ def _wait_for_port(port, proc, log_path, timeout):
     raise RuntimeError(f"Blender add-on did not open port {port} in {timeout}s. Log:\n{Path(log_path).read_text()[-3000:]}")
 
 
+def _stop(proc):
+    """Stop Blender: whole process group on POSIX (xvfb-run + Xvfb + Blender), plain kill on Windows."""
+    if os.name == "posix":
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+                proc.wait(timeout=15)
+                return
+            except ProcessLookupError:
+                return
+            except subprocess.TimeoutExpired:
+                continue
+    else:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=15)
+
+
 @pytest.fixture(scope="session")
 def live_blender():
     """Start real Blender (with UI, under xvfb when there's no display) running addon.py."""
@@ -157,18 +178,12 @@ def live_blender():
         env.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
     log_path = Path(tempfile.gettempdir()) / f"blendermcp_test_{port}.log"
     log = open(log_path, "w")
-    # Own process group, so stopping xvfb-run also stops Blender and Xvfb.
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    # POSIX: own process group, so stopping xvfb-run also stops Blender and Xvfb.
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
+                            start_new_session=(os.name == "posix"))
     try:
         _wait_for_port(port, proc, log_path, timeout=float(os.environ.get("BLENDER_START_TIMEOUT", "120")))
         yield {"port": port, "log": log_path}
     finally:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=15)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        _stop(proc)
         log.close()
