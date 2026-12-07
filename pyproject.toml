@@ -17,6 +17,11 @@ dependencies = [
     "mcp[cli]>=1.3.0",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
 [project.scripts]
 blender-mcp = "blender_mcp.server:main"
 
@@ -30,3 +35,10 @@ package-dir = {"" = "src"}
 [project.urls]
 "Homepage" = "https://github.com/yourusername/blender-mcp"
 "Bug Tracker" = "https://github.com/yourusername/blender-mcp/issues"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+markers = [
+    "blender: needs a real Blender binary (BLENDER_BIN or `blender` on PATH); skipped otherwise",
+]

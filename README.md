@@ -255,3 +255,18 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## Disclaimer
 
 This is a third-party integration and not made by Blender. Made by [Siddharth](https://x.com/sidahuj)
+
+## Tests
+
+```bash
+uv sync                      # installs pytest (dev group)
+uv run pytest                # unit tests; Blender tests are skipped without Blender
+
+# Real Blender (add-on + MCP server end to end). Linux without a display uses xvfb-run.
+BLENDER_BIN=/path/to/blender \
+BLENDER_MCP_SCRIPTS_DIR=/path/to/game-dev-starter-kit/pipeline3d/blender \
+uv run pytest -m blender
+```
+
+GitHub Actions (`.github/workflows/tests.yml`) runs both on every push and pull request,
+against Blender 4.5 LTS and 5.3, including the creature build → rig → Godot GLB export.
