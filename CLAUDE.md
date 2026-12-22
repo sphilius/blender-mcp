@@ -1,486 +1,116 @@
-# CLAUDE.md - BlenderMCP Developer Guide
+# CLAUDE.md: blender-mcp (sphilius fork)
 
-**Last Updated**: November 16, 2025
-**Version**: 1.1.3
-**Repository**: [blender-mcp](https://github.com/ahujasid/blender-mcp)
+**Package version:** 1.2.0 (`pyproject.toml`). The add-on reports `bl_info` version (1, 3).
+**Checked against:** `main` at f17fbf5 (Dec 2025).
+**Upstream:** fork of [ahujasid/blender-mcp](https://github.com/ahujasid/blender-mcp) at its v1.1-era code. Upstream has moved on (2.x, and GPL-3.0 from 2.4.0), so don't copy upstream code in without checking its licence.
 
-## Project Overview
-
-BlenderMCP is a Model Context Protocol (MCP) server that bridges Blender 3D modeling software with Claude AI, enabling natural language-driven 3D content creation. Users can describe scenes in plain English, and Claude will manipulate Blender to create them.
-
-### Purpose
-
-Enable AI-assisted 3D modeling by allowing Claude to:
-- Inspect and understand Blender scenes
-- Execute Python code in Blender's context
-- Download and integrate high-quality assets from Poly Haven
-- Generate custom 3D models using Hyper3D Rodin AI
-- Apply materials, textures, and lighting
-- Manage spatial relationships between objects
+This fork adds the tools that drive the Blender to Godot asset pipeline in
+[sphilius/game-dev-starter-kit `pipeline3d/`](https://github.com/sphilius/game-dev-starter-kit/tree/main/pipeline3d):
+pipeline scripts, viewport screenshots, and Tripo, Meshy and Rodin generation with your own key.
 
 ## Architecture
 
-### Two-Component System
+Two processes, two links:
 
 ```
-┌─────────────────┐         MCP Protocol          ┌──────────────────┐
-│  Claude Desktop │ ◄──────────────────────────► │   MCP Server     │
-│   or Cursor     │      (stdio/websocket)        │  (server.py)     │
-└─────────────────┘                               └──────────────────┘
-                                                           │
-                                                           │ TCP Socket
-                                                           │ (port 9876)
-                                                           ▼
-                                                   ┌──────────────────┐
-                                                   │ Blender Addon    │
-                                                   │  (addon.py)      │
-                                                   │                  │
-                                                   │  ┌────────────┐  │
-                                                   │  │  Blender   │  │
-                                                   │  │   Python   │  │
-                                                   │  │    API     │  │
-                                                   │  └────────────┘  │
-                                                   └──────────────────┘
+MCP client (Claude, Cursor)
+      │  MCP over stdio. mcp.run() picks no other transport.
+      ▼
+MCP server: src/blender_mcp/server.py (FastMCP "BlenderMCP")
+      │  TCP socket, JSON, BLENDER_HOST:BLENDER_PORT (default localhost:9876)
+      ▼
+Blender add-on: addon.py (BlenderMCPServer, runs inside Blender)
 ```
 
-### Component Details
+- **`src/blender_mcp/server.py`** defines all the MCP tools and prompts. Most tools forward one command to the add-on. A few do their work in the server process: `list_pipeline_scripts`, the file read in `run_script_file`, and the `gen3d` provider calls.
+- **`addon.py`** is installed into Blender. Its sidebar panel (View3D > Sidebar > BlenderMCP) starts the socket server and holds the Poly Haven and Hyper3D toggles, the Rodin mode and the API key. The socket is read on a background thread, but every command runs on Blender's main thread through `bpy.app.timers`.
+- **`src/blender_mcp/gen3d.py`** is a CLI and library for the Tripo, Meshy and Rodin APIs. It's vendored verbatim from `game-dev-starter-kit/pipeline3d/gen3d.py`, so **change both copies together.**
+- `main.py` is a thin entry point. The installed script is `blender-mcp = blender_mcp.server:main`.
 
-**1. MCP Server** (`src/blender_mcp/server.py`)
-- Implements FastMCP protocol
-- Manages persistent TCP connection to Blender
-- Exposes tools and prompts to Claude
-- Handles timeouts and reconnection logic
-- File size: ~750 lines
-- Language: Python 3.10+
+### Socket protocol
 
-**2. Blender Addon** (`addon.py`)
-- Runs inside Blender as a plugin
-- Creates socket server on localhost:9876
-- Executes commands in Blender's main thread via `bpy.app.timers`
-- Handles Poly Haven and Hyper3D API calls
-- File size: ~68KB, extensive functionality
-- Blender version: 3.0+
+- Request: `{"type": "<command>", "params": {...}}`
+- Reply: `{"status": "success", "result": ...}` or `{"status": "error", "message": "..."}`
+- There's no length prefix. Each side keeps reading until the buffer parses as JSON.
+- Server timeout: `BLENDER_MCP_TIMEOUT` (default 180 s). Pipeline scripts can take minutes, so raise it for long bakes.
+- The add-on only registers Poly Haven and Hyper3D commands while their checkboxes are on. Otherwise it replies `Unknown command type`.
 
-## Available Tools
+## Tools (20) and prompts (2)
 
-### Core Tools (Always Available)
+`tests/test_server_unit.py::EXPECTED_TOOLS` is the source of truth. Update it whenever you add or rename a tool.
 
-**`get_scene_info()`**
-- Returns current scene information
-- Object count, names, types, locations
-- Limited to first 10 objects for performance
+**Core**
+- `get_scene_info`, `get_object_info(object_name)`
+- `execute_blender_code(code)` runs arbitrary Python in Blender and returns captured stdout.
+- `get_viewport_screenshot(max_size=800)` returns a PNG of the first 3D viewport. The bytes travel over the socket, so it also works when Blender is on another machine. It needs Blender's UI and raises if there's no 3D viewport.
 
-**`get_object_info(object_name)`**
-- Detailed object information
-- **World bounding box** - critical for spatial relationships
-- Location, rotation, scale, material info
+**Pipeline scripts** (this fork)
+- `list_pipeline_scripts(directory=None)` lists the `*.py` files in `BLENDER_MCP_SCRIPTS_DIR` (or `directory`), skipping `_private` ones, with the first docstring line of each.
+- `run_script_file(script_path, config=None)` reads the script in the server, appends a call to `main(config)`, sends it as `execute_code`, and returns the JSON after the `PIPELINE_RESULT ` marker, plus the tail of the log. The script must define `main(config) -> dict`. A relative `script_path` resolves inside `BLENDER_MCP_SCRIPTS_DIR`.
 
-**`execute_blender_code(code)`**
-- Execute arbitrary Python in Blender context
-- **CAUTION**: Powerful but potentially dangerous
-- Always save work before using
-- Returns stdout output (as of PR #97)
+**Cloud generation with your own key** (this fork, via `gen3d`)
+- `generate_3d_via_api(provider, mode, prompt, image_paths, options)` takes provider `tripo`, `meshy` or `rodin`, and mode `text`, `image` or `multiview`. It doesn't block: it returns a task id.
+- `poll_3d_api_task(provider, task_id)` checks that task id.
+- `rig_3d_via_api(provider, task_id, options)` works with `tripo` or `meshy` only.
+- `import_3d_api_result(provider, task_id, name, download_dir, prefer)` downloads the result (default `~/pipeline3d_downloads`) and imports it. When `BLENDER_HOST` isn't local, Blender downloads the result URL itself instead.
+- Keys come from the MCP server's environment: `TRIPO_API_KEY`, `MESHY_API_KEY`, `RODIN_API_KEY`.
 
-### Poly Haven Integration (Optional)
+**Poly Haven** (add-on checkbox): `get_polyhaven_status`, `get_polyhaven_categories`, `search_polyhaven_assets`, `download_polyhaven_asset`, `set_texture`
 
-**`get_polyhaven_status()`**
-- Check if Poly Haven is enabled
+**Hyper3D Rodin through the add-on** (add-on checkbox, mode, key): `get_hyper3d_status`, `generate_hyper3d_model_via_text`, `generate_hyper3d_model_via_images`, `poll_rodin_job_status`, `import_generated_asset`. Both generate tools take `tier` (`Sketch`, `Regular`, `Detail`, `Smooth`, `Gen-2`) and `mesh_mode` (`Raw` or `Quad`).
 
-**`get_polyhaven_categories(asset_type)`**
-- Browse categories: hdris, textures, models
+The add-on's Rodin mode decides which IDs come back and which you pass on:
 
-**`search_polyhaven_assets(asset_type, categories)`**
-- Search assets with filters
-- Returns sorted by popularity
+| Mode | Generate returns | Poll with | Import with |
+| --- | --- | --- | --- |
+| `MAIN_SITE` (hyper3d.ai, free-trial key available) | `{"task_uuid", "subscription_key"}` | `subscription_key` | `task_uuid` |
+| `FAL_AI` (queue.fal.run) | fal.ai's queue response, passed through unchanged. Its `request_id` is the ID you need | `request_id` | `request_id` |
 
-**`download_polyhaven_asset(asset_id, asset_type, resolution, file_format)`**
-- Download and import assets
-- HDRIs automatically set as environment
-- Textures create materials with PBR maps
-- Models imported into scene
+Image input also depends on the mode: `MAIN_SITE` takes `input_image_paths` (local files) and `FAL_AI` takes `input_image_urls`.
 
-**`set_texture(object_name, texture_id)`**
-- Apply downloaded texture to object
-- Creates material with proper node setup
+**Prompts:** `game_asset_pipeline` (stage order, generate → clean → look → rig → animate → export, plus the rules for Godot assets) and `asset_creation_strategy` (which integration to try first).
 
-### Hyper3D Rodin Integration (Optional)
+## Configuration
 
-**`get_hyper3d_status()`**
-- Check integration availability
-- Returns key type (free_trial or custom)
+These are environment variables for the MCP server (set in the client's `mcpServers` entry):
 
-**`generate_hyper3d_model_via_text(text_prompt, bbox_condition)`**
-- Text-to-3D generation
-- Returns task_uuid and subscription_key for polling
-- Free trial: limited generations per day
+| Variable | Default | Used for |
+| --- | --- | --- |
+| `BLENDER_HOST` / `BLENDER_PORT` | `localhost` / `9876` | where the add-on listens |
+| `BLENDER_MCP_TIMEOUT` | `180` | socket timeout in seconds |
+| `BLENDER_MCP_SCRIPTS_DIR` | unset | pipeline scripts, usually `<game-dev-starter-kit>/pipeline3d/blender` |
+| `TRIPO_API_KEY`, `MESHY_API_KEY`, `RODIN_API_KEY` | unset | `*_3d_via_api` tools |
 
-**`generate_hyper3d_model_via_images(input_image_paths, input_image_urls, bbox_condition)`**
-- Image-to-3D generation
-- Supports local paths (hyper3d.ai) or URLs (fal.ai)
-- Returns request_id for polling
+The README has a client config example. Users must also install this fork's `addon.py` in Blender, because the screenshot and the Rodin tier and mesh options live there.
 
-**`poll_rodin_job_status(subscription_key, request_id)`**
-- Check generation progress
-- Status: "Done", "Failed", "IN_PROGRESS", etc.
-- Polling API - only proceed when complete
+## Tests and CI
 
-**`import_generated_asset(name, task_uuid, request_id)`**
-- Import completed 3D model
-- **Critical**: Always check world_bounding_box after import
-- Adjust location, scale, rotation for proper placement
+```bash
+uv sync                      # installs pytest (dev group)
+uv run pytest -m "not blender"   # unit: fake add-on socket, no Blender, fast
 
-## Asset Creation Strategy
-
-The MCP server includes a sophisticated prompt that guides Claude's decision-making:
-
-```
-Priority Order:
-1. Check scene with get_scene_info()
-2. Verify Poly Haven status
-3. Verify Hyper3D status
-4. Use external assets (Poly Haven or Hyper3D)
-5. Only fall back to primitives when necessary
+BLENDER_BIN=/path/to/blender \
+BLENDER_MCP_SCRIPTS_DIR=/path/to/game-dev-starter-kit/pipeline3d/blender \
+uv run pytest -m blender     # real Blender running addon.py, driven over MCP stdio
 ```
 
-### Why This Matters
-
-- External assets are higher quality than primitives
-- Hyper3D is best for single items, not whole scenes
-- World bounding boxes ensure proper spatial relationships
-- Prevents object clipping and misalignment
-
-## Communication Protocol
-
-### JSON Message Format
-
-**Command (Client → Blender)**
-```json
-{
-  "type": "command_name",
-  "params": {
-    "param1": "value1",
-    "param2": "value2"
-  }
-}
-```
-
-**Response (Blender → Client)**
-```json
-{
-  "status": "success",
-  "result": { /* command-specific data */ }
-}
-```
-
-**Error Response**
-```json
-{
-  "status": "error",
-  "message": "Error description"
-}
-```
-
-### Socket Behavior
-
-- **Chunked responses**: Server collects complete JSON before parsing
-- **Timeout**: 15 seconds (matches on both sides)
-- **Reconnection**: Automatic on connection loss
-- **Buffering**: 8192 bytes per chunk
-
-## Recent Development History
-
-### Major Milestones
-
-**v1.1.0 - Integrations**
-- Added Poly Haven API support
-- Added Hyper3D Rodin integration
-- Enhanced asset creation strategy
-
-**Recent PRs & Commits**
-- **PR #97**: Return stdout from execute_code
-- **PR #91**: Updated Cursor integration instructions
-- **PR #88**: Rodin integration fixes (error messages, GLB import)
-- **PR #84**: Fixed PLANE object scale application
-- **Refactoring**: Removed create/delete/modify functions, shifted to code execution approach
-
-### Why the Refactoring?
-
-Early versions had specific functions for creating/modifying objects. The project pivoted to a more flexible `execute_blender_code` approach because:
-- More powerful and flexible
-- Handles edge cases better
-- Allows Claude to use full Blender Python API
-- Easier to maintain (one tool vs. many specific ones)
-
-## Known Issues & Troubleshooting
-
-### Connection Issues
-
-**Symptom**: "Could not connect to Blender"
-- **Fix**: Ensure Blender addon is running (sidebar → BlenderMCP → Connect)
-- **Note**: First command sometimes fails, subsequent commands work
-- **Workaround**: Restart both Claude and Blender addon
-
-### Timeout Errors
-
-**Symptom**: "Timeout waiting for Blender response"
-- **Fix**: Break complex operations into smaller steps
-- **Root cause**: 15-second timeout on socket operations
-- **Strategy**: Use incremental code execution instead of large blocks
-
-### Poly Haven Erratic Behavior
-
-**Symptom**: Downloads fail or behave inconsistently
-- **Fix**: Retry operation
-- **Note**: Mentioned in README troubleshooting, likely API rate limits
-- **Workaround**: Add delays between asset downloads
-
-### Hyper3D Daily Limits
-
-**Symptom**: "Insufficient balance" with free trial key
-- **Fix**: Wait until next day, or get custom API key
-- **Options**:
-  - hyper3d.ai for personal key
-  - fal.ai for alternative platform
-
-### Security Concerns
-
-**Issue**: `execute_blender_code` allows arbitrary code execution
-- **Risk**: Malicious or buggy code can crash Blender or corrupt files
-- **Mitigation**: Always save work before using
-- **Best practice**: Review generated code when possible
-
-## What's Working Well
-
-✅ **Robust Communication**: Chunked response handling prevents partial JSON errors
-✅ **Multiple Integrations**: Claude Desktop and Cursor both supported
-✅ **Asset Strategy**: Smart prompts guide Claude to make good choices
-✅ **Community**: Active Discord, GitHub sponsors, tutorial videos
-✅ **Flexibility**: Code execution approach handles diverse use cases
-✅ **Spatial Awareness**: World bounding boxes enable proper object placement
-
-## Development Roadmap
-
-### Short-term Improvements
-
-1. **Connection Stability**
-   - Fix "first command fails" issue
-   - Improve reconnection logic
-   - Better timeout handling
-
-2. **Asset Caching**
-   - Cache downloaded Poly Haven assets
-   - Reuse materials and textures
-   - Reduce redundant downloads
-
-3. **Error Messages**
-   - More specific error descriptions
-   - Debugging information for developers
-   - Better user-facing messages
-
-### Medium-term Goals
-
-4. **Enhanced Scene Understanding**
-   - Better spatial relationship detection
-   - Collision detection before object placement
-   - Automatic camera framing
-
-5. **Performance Optimization**
-   - Handle scenes with >100 objects
-   - Reduce JSON payload sizes
-   - Async operations where possible
-
-6. **Additional Integrations**
-   - More asset libraries
-   - AI texture generation
-   - Material marketplaces
-
-### Long-term Vision
-
-7. **Advanced Features**
-   - Animation support
-   - Physics simulation setup
-   - Rendering automation
-   - Multi-scene projects
-
-8. **Developer Experience**
-   - Better debugging tools
-   - Test suite for addon and server
-   - CI/CD pipeline
-
-## File Structure
-
-```
-blender-mcp/
-├── README.md                    # User documentation
-├── CLAUDE.md                    # This file - developer guide
-├── LICENSE                      # MIT License
-├── pyproject.toml              # Python package configuration
-├── uv.lock                     # Dependency lock file
-├── .python-version             # Python 3.13.2
-├── main.py                     # Entry point wrapper
-├── addon.py                    # Blender addon (68KB)
-├── src/
-│   └── blender_mcp/
-│       ├── __init__.py
-│       └── server.py           # MCP server implementation
-└── assets/
-    ├── addon-instructions.png  # Setup guide image
-    └── hammer-icon.png         # Tool icon
-
-Total commits: 91+
-Active contributors: Multiple (community-driven)
-```
-
-## Development Guidelines
-
-### Adding New Tools
-
-1. **Add handler in addon.py**
-   ```python
-   def my_new_tool(self, param1, param2):
-       # Implementation
-       return {"result": "data"}
-   ```
-
-2. **Register in command handlers**
-   ```python
-   handlers = {
-       "my_new_tool": self.my_new_tool,
-   }
-   ```
-
-3. **Add MCP tool in server.py**
-   ```python
-   @mcp.tool()
-   def my_new_tool(ctx: Context, param1: str, param2: int) -> str:
-       blender = get_blender_connection()
-       result = blender.send_command("my_new_tool", {
-           "param1": param1,
-           "param2": param2
-       })
-       return json.dumps(result)
-   ```
-
-### Testing Strategy
-
-- **Manual testing**: Use Claude to invoke new tools
-- **Save frequently**: execute_blender_code can crash Blender
-- **Check logs**: Both server.py and Blender console output
-- **Test edge cases**: Empty scenes, missing objects, etc.
-
-### Code Style
-
-- Python 3.10+ features allowed
-- Type hints appreciated but not required
-- Descriptive variable names
-- Comments for complex logic
-- Error handling with try/except
-
-## Integration Setup
-
-### Claude Desktop
-
-Edit `claude_desktop_config.json`:
-```json
-{
-  "mcpServers": {
-    "blender": {
-      "command": "uvx",
-      "args": ["blender-mcp"]
-    }
-  }
-}
-```
-
-### Cursor IDE
-
-**Mac**: Settings > MCP or `.cursor/mcp.json`:
-```json
-{
-  "mcpServers": {
-    "blender": {
-      "command": "uvx",
-      "args": ["blender-mcp"]
-    }
-  }
-}
-```
-
-**Windows**: Settings > MCP > Add Server:
-```json
-{
-  "mcpServers": {
-    "blender": {
-      "command": "cmd",
-      "args": ["/c", "uvx", "blender-mcp"]
-    }
-  }
-}
-```
-
-### Blender Addon Installation
-
-1. Download `addon.py`
-2. Blender > Edit > Preferences > Add-ons
-3. Install... > Select `addon.py`
-4. Enable "Interface: Blender MCP"
-5. 3D View sidebar (N) > BlenderMCP > Connect to Claude
-
-## Example Workflows
-
-### Creating a Scene
-
-```
-User: "Create a low poly dungeon scene with a dragon guarding gold"
-
-Claude:
-1. get_scene_info() - understand current state
-2. get_polyhaven_status() - check asset availability
-3. search_polyhaven_assets("models", "dungeon,medieval")
-4. download_polyhaven_asset("stone_wall_001", "models")
-5. generate_hyper3d_model_via_text("fantasy dragon")
-6. poll_rodin_job_status(...) - wait for completion
-7. import_generated_asset("Dragon", task_uuid)
-8. execute_blender_code() - position objects using bounding boxes
-```
-
-### Applying Textures
-
-```
-User: "Make the floor look like stone"
-
-Claude:
-1. get_scene_info() - find floor object
-2. search_polyhaven_assets("textures", "stone,floor")
-3. download_polyhaven_asset("cobblestone_001", "textures", "2k")
-4. set_texture("Floor", "cobblestone_001")
-```
-
-## Community & Support
-
-- **Discord**: [Join here](https://discord.gg/z5apgR8TFU)
-- **GitHub Issues**: Bug reports and feature requests
-- **GitHub Sponsors**: Support development
-- **YouTube**: Tutorial videos and demos
-- **Author**: [Siddharth Ahuja](https://x.com/sidahuj)
-
-## Contributing
-
-Contributions welcome! Areas of need:
-- Connection stability improvements
-- Additional asset integrations
-- Better error handling
-- Documentation and examples
-- Test coverage
-
-## License
-
-MIT License - See LICENSE file
-
----
-
-**Note**: This is a third-party integration, not officially made by Blender Foundation or Anthropic.
-
-**Warning**: Always save your Blender work before using execute_blender_code. The tool can execute arbitrary code and potentially crash Blender or corrupt files.
-
-**Pro Tip**: Start with simple commands to verify connection, then build up to complex scenes incrementally.
+- `tests/conftest.py` has `FakeBlender`, which speaks the socket protocol, and the fixture that launches real Blender (under `xvfb-run` on Linux without a display).
+- The integration tests cover scene info and code, a fixture script, the viewport PNG, and the full creature build → rig → Godot GLB export from the starter kit.
+- `.github/workflows/tests.yml` runs on every push and PR. Its `unit` job, plus a `blender` matrix of 4.5.17 (oldest supported LTS) and 5.3.0 (current), checks out game-dev-starter-kit for the pipeline scripts. To bump Blender, edit that matrix.
+- New tool checklist: add it to `EXPECTED_TOOLS`, give it a docstring (a test checks every tool has one), add a unit test against `FakeBlender`, and add a `blender`-marked test if it touches real `bpy`.
+
+## Gotchas
+
+- **Errors are text, not MCP errors.** Most tools catch exceptions and return `"Error ..."` strings, so the client sees `isError=False`. Callers and tests have to read the text. `get_viewport_screenshot` is the exception: it raises.
+- **`bpy.ops.wm.read_factory_settings` (or anything that reloads preferences) over MCP kills the add-on's socket server.** Clear the scene with data API calls instead.
+- **Screenshots under Xvfb can come back all black.** For headless previews, use `run_script_file("render_preview.py", ...)`.
+- `run_script_file` executes whatever file it's given inside Blender. It's as powerful as `execute_blender_code`.
+- The add-on has a built-in Rodin free-trial key. The free trial has daily limits, and `get_hyper3d_status` says which key type is in use.
+- `pyproject.toml` still has placeholder author and URLs, and a stray `.DS_Store` is committed. Both are known and harmless.
+
+## Working on this repo
+
+- Keep tool docstrings accurate: they're the tool descriptions agents read.
+- Keep `gen3d.py` byte-identical with the starter kit copy.
+- Changes to the add-on's protocol need matching changes in `FakeBlender`, or the unit tests will keep passing on a stale protocol.
+- Licence is MIT (`LICENSE`).
