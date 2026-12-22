@@ -1,0 +1,80 @@
+# Runs on every push and pull request.
+#   unit:    MCP server tests against a fake add-on socket (no Blender, ~1 min)
+#   blender: real Blender (headless under Xvfb) running addon.py, plus the
+#            game-dev-starter-kit pipeline: build creature -> rig -> export Godot GLB
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: uv sync
+      - name: Unit tests
+        run: uv run pytest -v -m "not blender"
+
+  blender:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported LTS and the current release. Bump the versions here.
+        include:
+          - series: "4.5"
+            version: "4.5.17"
+          - series: "5.3"
+            version: "5.3.0"
+    name: blender ${{ matrix.version }}
+    env:
+      BLENDER_DIR: ${{ github.workspace }}/.blender/blender-${{ matrix.version }}-linux-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      # The pipeline scripts live in the companion repo (public).
+      - uses: actions/checkout@v4
+        with:
+          repository: sphilius/game-dev-starter-kit
+          path: starter-kit
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: System libraries for Blender's UI under Xvfb
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb libegl1 libgl1 libglx-mesa0 libgl1-mesa-dri \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: .blender
+          key: blender-${{ matrix.version }}-linux-x64
+
+      - name: Download Blender ${{ matrix.version }}
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .blender
+          curl -fsSL "https://download.blender.org/release/Blender${{ matrix.series }}/blender-${{ matrix.version }}-linux-x64.tar.xz" \
+            | tar -xJ -C .blender
+
+      - name: Install
+        run: uv sync
+
+      - name: Blender integration tests
+        env:
+          BLENDER_BIN: ${{ env.BLENDER_DIR }}/blender
+          BLENDER_MCP_SCRIPTS_DIR: ${{ github.workspace }}/starter-kit/pipeline3d/blender
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: uv run pytest -v -m blender -rs
+
+      - name: Blender log on failure
+        if: failure()
+        run: tail -n 200 /tmp/blendermcp_test_*.log || true
