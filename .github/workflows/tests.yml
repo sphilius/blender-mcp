@@ -34,14 +34,27 @@ jobs:
     name: blender ${{ matrix.version }}
     env:
       BLENDER_DIR: ${{ github.workspace }}/.blender/blender-${{ matrix.version }}-linux-x64
+      HAS_KIT_TOKEN: ${{ secrets.STARTER_KIT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
 
-      # The pipeline scripts live in the companion repo (public).
-      - uses: actions/checkout@v4
+      # The pipeline scripts live in the companion repo. While it is public this needs no secret.
+      # If it is private, add a STARTER_KIT_TOKEN secret: a fine-grained token that can only read
+      # that repo's contents. With the secret set, a failed checkout fails the job. Without it, the
+      # creature pipeline test is skipped with a warning and every other Blender test still runs.
+      - name: Get the pipeline scripts
+        id: kit
+        continue-on-error: ${{ env.HAS_KIT_TOKEN != 'true' }}
+        uses: actions/checkout@v4
         with:
           repository: sphilius/game-dev-starter-kit
           path: starter-kit
+          token: ${{ secrets.STARTER_KIT_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Warn when the pipeline test will be skipped
+        if: steps.kit.outcome != 'success'
+        run: echo "::warning title=Pipeline test skipped::game-dev-starter-kit could not be read. Set the STARTER_KIT_TOKEN secret to run it."
 
       - uses: astral-sh/setup-uv@v6
 
