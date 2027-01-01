@@ -96,7 +96,7 @@ uv run pytest -m blender     # real Blender running addon.py, driven over MCP st
 
 - `tests/conftest.py` has `FakeBlender`, which speaks the socket protocol, and the fixture that launches real Blender (under `xvfb-run` on Linux without a display).
 - The integration tests cover scene info and code, a fixture script, the viewport PNG, and the full creature build → rig → Godot GLB export from the starter kit.
-- `.github/workflows/tests.yml` runs on every push and PR. Its `unit` job, plus a `blender` matrix of 4.5.17 (oldest supported LTS) and 5.3.0 (current), checks out game-dev-starter-kit for the pipeline scripts. To bump Blender, edit that matrix.
+- `.github/workflows/tests.yml` runs on every push and PR. Its `unit` job, plus a `blender` matrix of 4.5.17 (oldest supported LTS) and 5.3.0 (current), checks out game-dev-starter-kit for the pipeline scripts. If that repo is private, the `STARTER_KIT_TOKEN` secret (read-only, that repo only) is needed, or the creature pipeline test is skipped with a warning. To bump Blender, edit that matrix.
 - New tool checklist: add it to `EXPECTED_TOOLS`, give it a docstring (a test checks every tool has one), add a unit test against `FakeBlender`, and add a `blender`-marked test if it touches real `bpy`.
 
 ## Gotchas
